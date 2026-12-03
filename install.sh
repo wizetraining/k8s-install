@@ -1,101 +1,70 @@
 #!/bin/bash
+#
+# Installation du cluster-app depuis le poste (Linux) :
+# VM Vagrant, puis kubectl, Helm et longhornctl sur le poste, aux versions de settings.env.
 
-# ==============================================================================
-# 1. CONFIGURATION RÉSEAU ET VIRTUALISATION (Vagrant/VirtualBox)
-# ==============================================================================
+set -euo pipefail
+cd "$(dirname "$0")"
+source ./settings.env
 
-# Autoriser toutes les plages IP pour VirtualBox (évite les erreurs de restriction réseau)
-cat << _EOF | sudo tee /etc/vbox/networks.conf > /dev/null
-# Résolution des problèmes réseau potentiels (VBox)
+case "$(uname -m)" in
+  x86_64)        ARCH=amd64 ;;
+  aarch64|arm64) ARCH=arm64 ;;
+  *) echo "Architecture non supportée : $(uname -m)" >&2; exit 1 ;;
+esac
+
+add_line() { grep -qxF "$2" "$1" 2>/dev/null || echo "$2" >> "$1"; }
+
+# =============================================================================
+# 1. Virtualisation et VM
+# =============================================================================
+# Autoriser toutes les plages IP pour les réseaux privés VirtualBox
+cat <<CONF | sudo tee /etc/vbox/networks.conf > /dev/null
 * 0.0.0.0/0 ::/0
-_EOF
+CONF
 
-# Installation du plugin pour gérer la taille des disques dans Vagrant
-vagrant plugin install vagrant-disksize
-
-# Lancement de l'infrastructure via Vagrant
+vagrant plugin list | grep -q vagrant-disksize || vagrant plugin install vagrant-disksize
 vagrant up
 
-# ==============================================================================
-# 2. INSTALLATION DES OUTILS SYSTÈME ET CLI KUBERNETES
-# ==============================================================================
-
-# Mise à jour et installation des dépendances système
+# =============================================================================
+# 2. Outils sur le poste
+# =============================================================================
 sudo apt update && sudo apt install -y curl bash-completion vim git
 
-# Installation de kubectl (dernière version stable)
-# K8S_RELEASE=$(curl -Ls https://dl.k8s.io/release/stable.txt)
-K8S_RELEASE=v1.37.1
-curl -LO "https://dl.k8s.io/release/${K8S_RELEASE}/bin/linux/amd64/kubectl"
+# kubectl, à la version du cluster
+curl -fsSLO "https://dl.k8s.io/release/v${KUBERNETES_VERSION}/bin/linux/${ARCH}/kubectl"
 chmod +x ./kubectl
 sudo mv ./kubectl /usr/local/bin/kubectl
-
-# Vérification de l'installation
 kubectl version --client
 
-# ==============================================================================
-# 3. CONFIGURATION DU SHELL (Auto-complétion et Alias)
-# ==============================================================================
+# Complétion et alias
+add_line ~/.bashrc 'source <(kubectl completion bash)'
+add_line ~/.bashrc 'alias k=kubectl'
+add_line ~/.bashrc 'complete -o default -F __start_kubectl k'
 
-# Ajout de l'auto-complétion et de l'alias 'k' dans le .bashrc
-{
-    echo 'source <(kubectl completion bash)'
-    echo 'alias k=kubectl'
-    echo 'complete -o default -F __start_kubectl k'
-} >> ~/.bashrc
-
-# Application immédiate des changements pour la session actuelle
-source ~/.bashrc
-
-# ==============================================================================
-# 4. GESTION DES PAQUETS AVEC HELM
-# ==============================================================================
-
-# Téléchargement et installation de Helm 3
+# Helm
 curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3
 chmod 700 get_helm.sh
-./get_helm.sh
-rm get_helm.sh # Nettoyage du script d'installation
+if [ -n "${HELM_VERSION}" ]; then DESIRED_VERSION="${HELM_VERSION}" ./get_helm.sh; else ./get_helm.sh; fi
+rm -f get_helm.sh
 
-# ==============================================================================
-# 5. CONFIGURATION DU CONTEXTE KUBERNETES (Kubeconfig)
-# ==============================================================================
-
-# Création du dossier de config et copie du fichier de configuration K8s
+# =============================================================================
+# 3. Accès au cluster (kubeconfig produit par le master dans ./configs)
+# =============================================================================
 mkdir -p ~/.kube
-cp ${PWD}/configs/config ~/.kube/config
+cp ./configs/config ~/.kube/config
 chmod 600 ~/.kube/config
-
-# Vérification de la connexion au cluster
 kubectl get nodes -o wide
 
-# ==============================================================================
-# 6. VÉRIFICATION DE L'ÉTAT DU STOCKAGE (Longhorn)
-# ==============================================================================
-
-# Téléchargement de l'outil de diagnostic Longhorn (version AMD64 par défaut)
-curl -sSfL -o longhornctl https://github.com/longhorn/cli/releases/download/v1.12.2/longhornctl-linux-amd64
+# =============================================================================
+# 4. Vérification des prérequis de Longhorn
+# =============================================================================
+curl -fsSL -o longhornctl \
+  "https://github.com/longhorn/cli/releases/download/v${LONGHORN_VERSION}/longhornctl-linux-${ARCH}"
 chmod +x longhornctl
+KUBECONFIG="$HOME/.kube/config" ./longhornctl check preflight
 
-# Vérification des prérequis système pour Longhorn
-
-export KUBECONFIG="$HOME/.kube/config"
-./longhornctl check preflight
-
-# ==============================================================================
-# 7. ACCÈS À L'INTERFACE HEADLAMP (Dashboard)
-# ==============================================================================
-
-# Récupération automatique du nom du Pod Headlamp
-export POD_NAME=$(kubectl get pods --namespace kube-system -l "app.kubernetes.io/name=headlamp,app.kubernetes.io/instance=my-headlamp" -o jsonpath="{.items[0].metadata.name}")
-
-# Récupération du port du conteneur
-export CONTAINER_PORT=$(kubectl get pod --namespace kube-system $POD_NAME -o jsonpath="{.spec.containers[0].ports[0].containerPort}")
-
-# Génération d'un jeton (token) pour se connecter à l'interface
-echo "--- Token de connexion Headlamp ---"
-kubectl create token my-headlamp --namespace kube-system
-
-# Redirection de port pour accéder à l'interface sur http://localhost:8080
-echo "Accès Headlamp disponible sur http://localhost:8080"
-kubectl --namespace kube-system port-forward $POD_NAME 8080:$CONTAINER_PORT
+# =============================================================================
+# 5. Accès au Dashboard Headlamp
+# =============================================================================
+./access-dashboard.sh

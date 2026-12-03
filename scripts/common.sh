@@ -1,187 +1,102 @@
 #!/bin/bash
 #
-# Common setup for all servers (Control Plane and Nodes)
+# Socle commun à tous les nœuds (master et workers) :
+# système, disque Longhorn, containerd, paquets Kubernetes.
+# Versions et paramètres : /vagrant/settings.env. Adresse du nœud : NODE_IP (Vagrantfile).
 
 set -euxo pipefail
+source /vagrant/settings.env
+: "${NODE_IP:?NODE_IP doit être fourni par le Vagrantfile}"
 
+K8S_MINOR="${KUBERNETES_VERSION%.*}"                                  # 1.37.1 -> 1.37
+K8S_KEYRING="/etc/apt/keyrings/kubernetes-${K8S_MINOR//./-}-apt-keyring.gpg"
+ARCH="$(dpkg --print-architecture)"                                   # amd64 | arm64
+export DEBIAN_FRONTEND=noninteractive
+
+# Ajoute une ligne à un fichier si elle n'y est pas déjà (provisionnement rejouable).
+add_line() { grep -qxF "$2" "$1" 2>/dev/null || echo "$2" >> "$1"; }
+
+### Vérifications -------------------------------------------------------------
 source /etc/lsb-release
 if [ "$DISTRIB_RELEASE" != "24.04" ]; then
-    echo "################################# "
-    echo "############ WARNING ############ "
-    echo "################################# "
-    echo
-    echo "This script only works on Ubuntu 24.04!"
-    echo "You're using: ${DISTRIB_DESCRIPTION}"
-    echo "Better ABORT with Ctrl+C. Or press any key to continue the install"
-    read
-fi
-
-KUBE_VERSION=1.37.1
-
-# get platform
-PLATFORM=`uname -p`
-
-if [ "${PLATFORM}" == "aarch64" ]; then
-  PLATFORM="arm64"
-elif [ "${PLATFORM}" == "x86_64" ]; then
-  PLATFORM="amd64"
-else
-  echo "${PLATFORM} has to be either amd64 or arm64/aarch64. Check containerd supported binaries page"
-  echo "https://github.com/containerd/containerd/blob/main/docs/getting-started.md#option-1-from-the-official-binaries"
+  echo "Ce script est prévu pour Ubuntu 24.04 (détecté : ${DISTRIB_DESCRIPTION})." >&2
   exit 1
 fi
 
-###
-
-# ----------------------------------------------------------------------------
-# LVM CONFIGURATION FOR LONGHORN
-# ----------------------------------------------------------------------------
-echo "Configuring LVM for Longhorn storage..."
-
-# Variables
-DISK_DEV="/dev/sdb"
-VG_NAME="longhorn-vg"
-LV_NAME="longhorn-lv"
-MOUNT_POINT="/var/lib/longhorn"
-
-# 1. Install LVM2 if not present
-if ! command -v pvcreate &> /dev/null; then
-    echo "Installing lvm2..."
-    apt-get update -y
-    apt-get install -y lvm2
-fi
-
-# 2. Check if the disk exists
+### Disque dédié à Longhorn (LVM sur /dev/sdb, monté sur /var/lib/longhorn) --
+apt-get update -y
+apt-get install -y lvm2
+DISK_DEV="/dev/sdb"; VG_NAME="longhorn-vg"; LV_NAME="longhorn-lv"; MOUNT_POINT="/var/lib/longhorn"
 if [ -b "$DISK_DEV" ]; then
-    
-    # Check if PV exists, if not create it
-    if ! pvs "$DISK_DEV" >/dev/null 2>&1; then
-        echo "Creating Physical Volume on $DISK_DEV..."
-        pvcreate "$DISK_DEV"
-    fi
-
-    # Check if VG exists, if not create it
-    if ! vgs "$VG_NAME" >/dev/null 2>&1; then
-        echo "Creating Volume Group $VG_NAME..."
-        vgcreate "$VG_NAME" "$DISK_DEV"
-    fi
-
-    # Check if LV exists, if not create it (using 100% of the disk)
-    if ! lvs "$VG_NAME/$LV_NAME" >/dev/null 2>&1; then
-        echo "Creating Logical Volume $LV_NAME..."
-        lvcreate -l 100%FREE -n "$LV_NAME" "$VG_NAME"
-    fi
-
-    # Define the device path for the new LV
-    LV_DEVICE="/dev/$VG_NAME/$LV_NAME"
-
-    # 3. Format the LV with ext4 if it doesn't have a filesystem
-    if ! blkid "$LV_DEVICE" >/dev/null 2>&1; then
-        echo "Formatting $LV_DEVICE with ext4..."
-        mkfs.ext4 "$LV_DEVICE"
-    fi
-
-    # 4. Create Mount Point
-    mkdir -p "$MOUNT_POINT"
-
-    # 5. Mount the disk
-    if ! mountpoint -q "$MOUNT_POINT"; then
-        echo "Mounting $LV_DEVICE to $MOUNT_POINT..."
-        mount "$LV_DEVICE" "$MOUNT_POINT"
-    fi
-
-    # 6. Add to /etc/fstab for persistence
-    # We use the UUID to be safe, though /dev/mapper/... is also common for LVM
-    UUID=$(blkid -s UUID -o value "$LV_DEVICE")
-    if ! grep -q "$UUID" /etc/fstab; then
-        echo "Adding entry to /etc/fstab..."
-        echo "UUID=$UUID $MOUNT_POINT ext4 defaults 0 0" >> /etc/fstab
-    fi
-
-    echo "LVM Setup Complete. Status:"
-    lvs -o lv_name,vg_name,lv_size,lv_attr
-    df -h | grep "$MOUNT_POINT"
-
+  pvs "$DISK_DEV" >/dev/null 2>&1          || pvcreate "$DISK_DEV"
+  vgs "$VG_NAME" >/dev/null 2>&1           || vgcreate "$VG_NAME" "$DISK_DEV"
+  lvs "$VG_NAME/$LV_NAME" >/dev/null 2>&1  || lvcreate -l 100%FREE -n "$LV_NAME" "$VG_NAME"
+  LV_DEVICE="/dev/$VG_NAME/$LV_NAME"
+  blkid "$LV_DEVICE" >/dev/null 2>&1       || mkfs.ext4 "$LV_DEVICE"
+  mkdir -p "$MOUNT_POINT"
+  mountpoint -q "$MOUNT_POINT"             || mount "$LV_DEVICE" "$MOUNT_POINT"
+  UUID=$(blkid -s UUID -o value "$LV_DEVICE")
+  add_line /etc/fstab "UUID=$UUID $MOUNT_POINT ext4 defaults 0 0"
 else
-    echo "WARNING: Disk $DISK_DEV not found! Skipping LVM setup."
+  echo "ATTENTION : disque $DISK_DEV absent, Longhorn utilisera le disque système."
 fi
 
+### Terminal ------------------------------------------------------------------
+apt-get install -y bash-completion binutils
+for line in 'colorscheme ron' 'set tabstop=2' 'set shiftwidth=2' 'set expandtab'; do add_line ~/.vimrc "$line"; done
+for line in 'source <(kubectl completion bash)' 'alias k=kubectl' 'alias c=clear' 'complete -o default -F __start_kubectl k'; do
+  add_line ~/.bashrc "$line"
+done
 
-### setup terminal
-apt-get --allow-unauthenticated update
-apt-get --allow-unauthenticated install -y bash-completion binutils 
-echo 'colorscheme ron' >> ~/.vimrc
-echo 'set tabstop=2' >> ~/.vimrc
-echo 'set shiftwidth=2' >> ~/.vimrc
-echo 'set expandtab' >> ~/.vimrc
-echo 'source <(kubectl completion bash)' >> ~/.bashrc
-echo 'alias k=kubectl' >> ~/.bashrc
-echo 'alias c=clear' >> ~/.bashrc
-echo 'complete -F __start_kubectl k' >> ~/.bashrc
-sed -i '1s/^/force_color_prompt=yes\n/' ~/.bashrc
-
-
-### disable linux swap and remove any existing swap partitions
+### Swap ----------------------------------------------------------------------
 swapoff -a
-sed -i '/\sswap\s/ s/^\(.*\)$/#\1/g' /etc/fstab
+sed -i '/\sswap\s/ s/^\([^#].*\)$/#\1/g' /etc/fstab
 
-
-### remove packages
+### Nettoyage (rend le provisionnement rejouable) -----------------------------
 kubeadm reset -f || true
-crictl rm --force $(crictl ps -a -q) || true
-apt-mark unhold kubelet kubeadm kubectl kubernetes-cni || true
-apt-get remove -y docker.io containerd kubelet kubeadm kubectl kubernetes-cni || true
-apt-get autoremove -y
-systemctl daemon-reload
+apt-mark unhold kubelet kubeadm kubectl kubernetes-cni containerd || true
 
-
-### install packages
-apt-get install -y apt-transport-https ca-certificates open-iscsi nfs-common cryptsetup dmsetup
+### Paquets Kubernetes --------------------------------------------------------
+apt-get install -y apt-transport-https ca-certificates curl gpg open-iscsi nfs-common cryptsetup dmsetup
 mkdir -p /etc/apt/keyrings
-rm /etc/apt/keyrings/kubernetes-1-37-apt-keyring.gpg || true
-curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.37/deb/Release.key | sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-1-37-apt-keyring.gpg
-echo > /etc/apt/sources.list.d/kubernetes.list
-echo "deb [signed-by=/etc/apt/keyrings/kubernetes-1-37-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.37/deb/ /" | sudo tee -a /etc/apt/sources.list.d/kubernetes.list
-apt-get --allow-unauthenticated update
-apt-get --allow-unauthenticated install -y containerd kubelet=${KUBE_VERSION}-1.1 kubeadm=${KUBE_VERSION}-1.1 kubectl=${KUBE_VERSION}-1.1 kubernetes-cni
+curl -fsSL "https://pkgs.k8s.io/core:/stable:/v${K8S_MINOR}/deb/Release.key" | gpg --dearmor --yes -o "$K8S_KEYRING"
+echo "deb [signed-by=${K8S_KEYRING}] https://pkgs.k8s.io/core:/stable:/v${K8S_MINOR}/deb/ /" \
+  > /etc/apt/sources.list.d/kubernetes.list
+apt-get update -y
+apt-get install -y --allow-downgrades --allow-change-held-packages containerd \
+  "kubelet=${KUBERNETES_VERSION}-*" "kubeadm=${KUBERNETES_VERSION}-*" "kubectl=${KUBERNETES_VERSION}-*" kubernetes-cni
 apt-mark hold kubelet kubeadm kubectl kubernetes-cni
 
+### containerd ----------------------------------------------------------------
+# Le paquet Ubuntu fournit l'unité systemd et runc ; on remplace ses binaires par la version choisie.
+if [ -n "${CONTAINERD_VERSION}" ]; then
+  curl -fsSL -o /tmp/containerd.tgz \
+    "https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}/containerd-${CONTAINERD_VERSION}-linux-${ARCH}.tar.gz"
+  systemctl stop containerd || true
+  tar -xzf /tmp/containerd.tgz -C /usr          # l'archive contient bin/ -> /usr/bin
+  rm -f /tmp/containerd.tgz
+  apt-mark hold containerd                      # un apt upgrade ne doit pas écraser ces binaires
+  systemctl unmask containerd || true
+fi
 
-### install containerd 2.4
-wget https://github.com/containerd/containerd/releases/download/v2.4.0/containerd-2.4.0-linux-${PLATFORM}.tar.gz
-tar xvf containerd-2.4.0-linux-${PLATFORM}.tar.gz
-systemctl stop containerd
-mv bin/* /usr/bin
-rm -rf bin containerd-2.4.0-linux-${PLATFORM}.tar.gz
-systemctl unmask containerd
-systemctl start containerd
-
-### install crictl
-VERSION="v1.37.0"
-ARCH="amd64"
-curl -sL "https://github.com/kubernetes-sigs/cri-tools/releases/download/${VERSION}/crictl-${VERSION}-linux-${ARCH}.tar.gz" | sudo tar -xzf - -C /usr/local/bin
-
-### containerd
-cat <<EOF | sudo tee /etc/modules-load.d/containerd.conf
+cat > /etc/modules-load.d/containerd.conf <<CONF
 overlay
 br_netfilter
-EOF
-sudo modprobe overlay
-sudo modprobe br_netfilter
-sudo modprobe iscsi_tcp
-sudo modprobe dm_crypt
-sudo modprobe nfs
-cat <<EOF | sudo tee /etc/sysctl.d/99-kubernetes-cri.conf
+CONF
+for mod in overlay br_netfilter iscsi_tcp dm_crypt nfs; do modprobe "$mod"; done
+
+cat > /etc/sysctl.d/99-kubernetes-cri.conf <<CONF
 net.bridge.bridge-nf-call-iptables  = 1
 net.ipv4.ip_forward                 = 1
 net.bridge.bridge-nf-call-ip6tables = 1
-EOF
-sudo sysctl --system
-sudo mkdir -p /etc/containerd
+CONF
+sysctl --system
 
-
-### containerd config
-cat > /etc/containerd/config.toml <<EOF
+# Configuration adaptée à la version majeure réellement installée (pilote de cgroups systemd).
+mkdir -p /etc/containerd
+CONTAINERD_MAJOR="$(containerd --version | awk '{print $3}' | sed 's/^v//' | cut -d. -f1)"
+if [ "$CONTAINERD_MAJOR" -ge 2 ]; then
+  cat > /etc/containerd/config.toml <<CONF
 version = 3
 root = "/var/lib/containerd"
 state = "/run/containerd"
@@ -192,35 +107,28 @@ oom_score = 0
 
   [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc.options]
     SystemdCgroup = true
-EOF
+CONF
+else
+  containerd config default > /etc/containerd/config.toml
+  sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+fi
 
+# crictl est fourni par le paquet cri-tools (dépendance de kubeadm), à la version mineure de Kubernetes.
+echo "runtime-endpoint: unix:///run/containerd/containerd.sock" > /etc/crictl.yaml
 
-### crictl uses containerd as default
-{
-cat <<EOF | sudo tee /etc/crictl.yaml
-runtime-endpoint: unix:///run/containerd/containerd.sock
-EOF
-}
+### kubelet -------------------------------------------------------------------
+# --node-ip : le kubelet annonce l'IP du réseau privé, et non celle de l'interface NAT de Vagrant.
+cat > /etc/default/kubelet <<CONF
+KUBELET_EXTRA_ARGS="--container-runtime-endpoint=unix:///run/containerd/containerd.sock --node-ip=${NODE_IP}"
+CONF
 
-
-### kubelet should use containerd
-{
-cat <<EOF | sudo tee /etc/default/kubelet
-KUBELET_EXTRA_ARGS="--container-runtime-endpoint unix:///run/containerd/containerd.sock"
-EOF
-}
-
-
-
-### start services
+### Démarrage des services ----------------------------------------------------
 systemctl daemon-reload
 systemctl enable containerd
 systemctl restart containerd
-systemctl enable kubelet && systemctl start kubelet
+systemctl enable kubelet
+systemctl restart kubelet
 
-### verify services
-systemctl status containerd --no-pager
-systemctl status kubelet --no-pager
-
-### verify containerd socket
+containerd --version
+kubeadm version -o short
 ls -l /run/containerd/containerd.sock

@@ -1,2 +1,8 @@
 **/.DS_Store
 .DS_Store
+
+# État local de Vagrant (disques, identifiants des VM)
+.vagrant/
+
+# Produits par le provisionnement : contiennent le kubeconfig administrateur (secret)
+configs/

@@ -1,27 +1,19 @@
 #!/bin/bash
 #
-# Setup for Node servers
+# Worker : jonction au cluster avec la commande générée par le master.
 
 set -euxo pipefail
+CONFIG_PATH="/vagrant/configs"
 
 kubeadm reset -f
 systemctl daemon-reload
-service kubelet start
+systemctl restart kubelet
 
-echo
-echo "EXECUTE ON MASTER: kubeadm token create --print-join-command --ttl 0"
-echo "THEN RUN THE OUTPUT AS COMMAND HERE TO ADD AS WORKER"
-echo
+bash "$CONFIG_PATH/join.sh"
 
-config_path="/vagrant/configs"
-
-/bin/bash $config_path/join.sh -v
-
-sudo -i -u vagrant bash << EOF
-whoami
+sudo -i -u vagrant bash <<SHELL
 mkdir -p /home/vagrant/.kube
-sudo cp -i $config_path/config /home/vagrant/.kube/
+sudo cp -f ${CONFIG_PATH}/config /home/vagrant/.kube/config
 sudo chown 1000:1000 /home/vagrant/.kube/config
-NODENAME=$(hostname -s)
-kubectl label node $(hostname -s) node-role.kubernetes.io/worker=worker
-EOF
+kubectl label node $(hostname -s) node-role.kubernetes.io/worker=worker --overwrite
+SHELL

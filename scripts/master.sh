@@ -1,77 +1,77 @@
 #!/bin/bash
 #
-# Setup for Control Plane (Master) servers
-
-# rm /root/.kube/config || true
-# kubeadm init --kubernetes-version=${KUBE_VERSION} --ignore-preflight-errors=NumCPU --skip-token-print --pod-network-cidr 192.168.0.0/16
-
+# Plan de contrôle : kubeadm init, etcdctl, Helm, Cilium, metrics-server.
+# Versions et paramètres : /vagrant/settings.env. Adresse du nœud : NODE_IP (Vagrantfile).
 
 set -euxo pipefail
+source /vagrant/settings.env
+: "${NODE_IP:?NODE_IP doit être fourni par le Vagrantfile}"
 
-NODENAME=$(hostname -s)
+ARCH="$(dpkg --print-architecture)"
+NODENAME="$(hostname -s)"
+CONFIG_PATH="/vagrant/configs"
 
-sudo kubeadm config images pull
+# Ajoute "--version X" à une commande helm si une version est renseignée.
+chart_version() { [ -n "$1" ] && echo "--version $1" || true; }
 
-echo "Preflight Check Passed: Downloaded All Required Images"
+### kubeadm init --------------------------------------------------------------
+kubeadm config images pull --kubernetes-version "v${KUBERNETES_VERSION}"
+kubeadm init \
+  --kubernetes-version "v${KUBERNETES_VERSION}" \
+  --apiserver-advertise-address="${NODE_IP}" \
+  --apiserver-cert-extra-sans="${NODE_IP}" \
+  --pod-network-cidr="${POD_CIDR}" \
+  --service-cidr="${SERVICE_CIDR}" \
+  --node-name "${NODENAME}" \
+  --ignore-preflight-errors Swap
 
-sudo kubeadm init --apiserver-advertise-address=$CONTROL_IP --apiserver-cert-extra-sans=$CONTROL_IP --pod-network-cidr=$POD_CIDR --service-cidr=$SERVICE_CIDR --node-name "$NODENAME" --ignore-preflight-errors Swap
+mkdir -p "$HOME/.kube"
+cp -f /etc/kubernetes/admin.conf "$HOME/.kube/config"
 
-mkdir -p "$HOME"/.kube
-sudo cp -i /etc/kubernetes/admin.conf "$HOME"/.kube/config
-sudo chown "$(id -u)":"$(id -g)" "$HOME"/.kube/config
+### etcdctl / etcdutl, à la version d'etcd livrée avec ce Kubernetes --------------
+ETCD_VERSION="$(kubeadm config images list --kubernetes-version "v${KUBERNETES_VERSION}" \
+  | grep '/etcd:' | sed 's/.*://; s/-[0-9]*$//')"
+ETCD_DIR="etcd-v${ETCD_VERSION}-linux-${ARCH}"
+curl -fsSL -o /tmp/etcd.tgz "https://github.com/etcd-io/etcd/releases/download/v${ETCD_VERSION}/${ETCD_DIR}.tar.gz"
+tar -xzf /tmp/etcd.tgz -C /tmp
+install -m 0755 "/tmp/${ETCD_DIR}/etcdctl" "/tmp/${ETCD_DIR}/etcdutl" /usr/local/bin/
+rm -f /tmp/etcd.tgz
+rm -rf "/tmp/${ETCD_DIR:?}"
+etcdctl version
 
-# etcdctl
+### Partage du kubeconfig et de la commande de jonction (dossier /vagrant) -------
+mkdir -p "$CONFIG_PATH"
+rm -f "${CONFIG_PATH:?}"/*
+cp /etc/kubernetes/admin.conf "$CONFIG_PATH/config"
+kubeadm token create --print-join-command > "$CONFIG_PATH/join.sh"
+chmod +x "$CONFIG_PATH/join.sh"
 
-ETCDCTL_VERSION=v3.7.1
-ETCDCTL_ARCH=$(dpkg --print-architecture)
-ETCDCTL_VERSION_FULL=etcd-${ETCDCTL_VERSION}-linux-${ETCDCTL_ARCH}
-wget https://github.com/etcd-io/etcd/releases/download/${ETCDCTL_VERSION}/${ETCDCTL_VERSION_FULL}.tar.gz
-tar xzf ${ETCDCTL_VERSION_FULL}.tar.gz ${ETCDCTL_VERSION_FULL}/etcdctl
-mv ${ETCDCTL_VERSION_FULL}/etcdctl /usr/bin/
-rm -rf ${ETCDCTL_VERSION_FULL} ${ETCDCTL_VERSION_FULL}.tar.gz
-
-# Save Configs to shared /Vagrant location
-
-# For Vagrant re-runs, check if there is existing configs in the location and delete it for saving new configuration.
-
-config_path="/vagrant/configs"
-
-if [ -d $config_path ]; then
-  rm -f $config_path/*
-else
-  mkdir -p $config_path
-fi
-
-cp -i /etc/kubernetes/admin.conf $config_path/config
-touch $config_path/join.sh
-chmod +x $config_path/join.sh
-
-kubeadm token create --print-join-command > $config_path/join.sh
-
-# Install Cilium Network Plugin
-
-curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3
-chmod 700 get_helm.sh
-./get_helm.sh
-
-helm repo add cilium https://helm.cilium.io/
-helm install cilium cilium/cilium --version 1.20.5 --namespace kube-system 
-echo "Waiting for Cilium to be ready..."
-sleep 10
-kubectl -n kube-system wait --for=condition=Ready pod -l name=cilium-envoy --timeout=3600s
-sleep 5
-kubectl -n kube-system delete pods -l k8s-app=kube-dns --force --grace-period 0
-echo "Waiting for Cilium to be ready... done"
-
-
-sudo -i -u vagrant bash << EOF
-whoami
+sudo -i -u vagrant bash <<SHELL
 mkdir -p /home/vagrant/.kube
-sudo cp -i $config_path/config /home/vagrant/.kube/
+sudo cp -f ${CONFIG_PATH}/config /home/vagrant/.kube/config
 sudo chown 1000:1000 /home/vagrant/.kube/config
-EOF
+SHELL
 
-# Install Metrics Server
+### Helm ----------------------------------------------------------------------
+curl -fsSL -o /tmp/get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3
+chmod 700 /tmp/get_helm.sh
+if [ -n "${HELM_VERSION}" ]; then DESIRED_VERSION="${HELM_VERSION}" /tmp/get_helm.sh; else /tmp/get_helm.sh; fi
+rm -f /tmp/get_helm.sh
 
-kubectl apply -f https://raw.githubusercontent.com/techiescamp/kubeadm-scripts/main/manifests/metrics-server.yaml
+### Cilium (CNI) --------------------------------------------------------------
+# ipam.mode=kubernetes : Cilium utilise les plages de Pods attribuées par Kubernetes (POD_CIDR).
+helm repo add cilium https://helm.cilium.io/
+helm repo update
+helm upgrade --install cilium cilium/cilium --version "${CILIUM_VERSION}" \
+  --namespace kube-system \
+  --set ipam.mode=kubernetes
+kubectl -n kube-system rollout status daemonset/cilium --timeout=15m
+kubectl -n kube-system delete pods -l k8s-app=kube-dns --force --grace-period 0
 
+### metrics-server (kubectl top, HPA) -------------------------------------------
+# --kubelet-insecure-tls : les certificats des kubelets kubeadm sont auto-signés.
+helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
+helm repo update
+helm upgrade --install metrics-server metrics-server/metrics-server \
+  --namespace kube-system $(chart_version "${METRICS_SERVER_VERSION}") \
+  --set 'args={--kubelet-insecure-tls}'
